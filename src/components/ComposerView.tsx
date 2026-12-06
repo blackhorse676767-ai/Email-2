@@ -306,25 +306,34 @@ export const ComposerView: React.FC<ComposerViewProps> = ({
       return;
     }
 
-    const formData = new FormData();
     for (const file of fileArr) {
       if (file.size > 10 * 1024 * 1024) {
         setErrorMsg(`File "${file.name}" exceeds the 10 MB per-file limit.`);
         return;
       }
-      formData.append('files', file);
     }
 
     setUploadingFiles(true);
     try {
-      const res = await apiFetch<{ attachments: AttachmentItem[] }>('/api/attachments/upload', {
-        method: 'POST',
-        body: formData,
-        isFormData: true,
-      });
-      setAttachments((prev) => [...prev, ...res.attachments]);
+      for (const file of fileArr) {
+        const formData = new FormData();
+        formData.append('files', file);
+        const res = await apiFetch<{ attachments: AttachmentItem[] }>('/api/attachments/upload', {
+          method: 'POST',
+          body: formData,
+          isFormData: true,
+        });
+        setAttachments((prev) => [...prev, ...res.attachments]);
+      }
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Attachment upload failed.');
+      const msg = err instanceof Error ? err.message : 'Attachment upload failed.';
+      if (msg.includes('413') || /entity too large|payload too large/i.test(msg)) {
+        setErrorMsg(
+          'A file exceeded Vercel serverless upload limits (4 MB max per file; you can attach multiple files up to 18 MB total).'
+        );
+      } else {
+        setErrorMsg(msg);
+      }
     } finally {
       setUploadingFiles(false);
     }

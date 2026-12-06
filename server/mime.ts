@@ -9,6 +9,7 @@ export interface AttachmentRecord {
   stored_name: string;
   mime_type: string;
   size_bytes: number;
+  file_data_b64?: string;
 }
 
 export interface BuildEmailInput {
@@ -72,35 +73,52 @@ export function stripHtmlToText(html: string): string {
     .trim();
 }
 
-export function rewriteLinksForTracking(
+export async function rewriteLinksForTracking(
   html: string,
   trackingId: string,
   baseUrl: string
-): string {
+): Promise<string> {
   const cleanBase = baseUrl.replace(/\/+$/, '');
-  return html.replace(
-    /<a\b([^>]*?)\bhref\s*=\s*(?:"([^"]+)"|'([^']+)')([^>]*)>/gi,
-    (fullMatch, before, dqUrl, sqUrl, after) => {
-      const originalUrl = (dqUrl || sqUrl || '').trim();
-      if (!originalUrl) return fullMatch;
+  const regex = /<a\b([^>]*?)\bhref\s*=\s*(?:"([^"]+)"|'([^']+)')([^>]*)>/gi;
+  const matches = Array.from(html.matchAll(regex));
+  if (matches.length === 0) return html;
+
+  let output = '';
+  let lastIndex = 0;
+
+  for (const m of matches) {
+    const start = m.index ?? 0;
+    output += html.slice(lastIndex, start);
+    lastIndex = start + m[0].length;
+
+    const before = m[1] || '';
+    const originalUrl = (m[2] || m[3] || '').trim();
+    const after = m[4] || '';
+
+    let replacement = m[0];
+    if (originalUrl) {
       try {
         const parsed = new URL(originalUrl);
-        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-          return fullMatch;
+        if (
+          (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+          !originalUrl.includes('/unsubscribe/') &&
+          !originalUrl.includes('/api/track/')
+        ) {
+          const sig = await signTrackingRedirect(trackingId, originalUrl);
+          const trackedUrl = `${cleanBase}/api/track/click/${encodeURIComponent(
+            trackingId
+          )}?url=${encodeURIComponent(originalUrl)}&sig=${encodeURIComponent(sig)}`;
+          replacement = `<a${before}href="${trackedUrl}"${after}>`;
         }
-        if (originalUrl.includes('/unsubscribe/') || originalUrl.includes('/api/track/')) {
-          return fullMatch;
-        }
-        const sig = signTrackingRedirect(trackingId, originalUrl);
-        const trackedUrl = `${cleanBase}/api/track/click/${encodeURIComponent(
-          trackingId
-        )}?url=${encodeURIComponent(originalUrl)}&sig=${encodeURIComponent(sig)}`;
-        return `<a${before}href="${trackedUrl}"${after}>`;
       } catch {
-        return fullMatch;
+        // leave non-URLs untouched
       }
     }
-  );
+    output += replacement;
+  }
+
+  output += html.slice(lastIndex);
+  return output;
 }
 
 export function applyPersonalization(template: string, recipientName: string, recipientEmail: string): string {
@@ -126,7 +144,7 @@ function wrapBase64(b64: string): string {
   return chunks.join('\r\n');
 }
 
-export function buildRawGmailMessage(input: BuildEmailInput): string {
+export async function buildRawGmailMessage(input: BuildEmailInput): Promise<string> {
   const cleanBase = input.baseUrl.replace(/\/+$/, '');
   const unsubscribeUrl = `${cleanBase}/unsubscribe/${encodeURIComponent(input.trackingId)}`;
   const pixelUrl = `${cleanBase}/api/track/open/${encodeURIComponent(input.trackingId)}.gif`;
@@ -154,7 +172,7 @@ export function buildRawGmailMessage(input: BuildEmailInput): string {
   }
 
   if (input.trackClicks) {
-    htmlContent = rewriteLinksForTracking(htmlContent, input.trackingId, cleanBase);
+    htmlContent = await rewriteLinksForTracking(htmlContent, input.trackingId, cleanBase);
   }
 
   if (input.includeUnsubscribe) {
@@ -232,11 +250,15 @@ ${trackingPixelHtml}
     ];
 
     for (const att of input.attachments!) {
-      const resolved = path.resolve(UPLOAD_DIR, att.stored_name);
-      if (!resolved.startsWith(UPLOAD_DIR + path.sep) || !fs.existsSync(resolved)) {
-        continue;
+      let b64Content = att.file_data_b64 || '';
+      if (!b64Content && att.stored_name) {
+        const resolved = path.resolve(UPLOAD_DIR, att.stored_name);
+        if (resolved.startsWith(UPLOAD_DIR + path.sep) && fs.existsSync(resolved)) {
+          b64Content = fs.readFileSync(resolved).toString('base64');
+        }
       }
-      const fileBuf = fs.readFileSync(resolved);
+      if (!b64Content) continue;
+
       const safeFilename = sanitizeHeaderValue(att.original_name).replace(/"/g, "'");
       const safeMime = sanitizeHeaderValue(att.mime_type || 'application/octet-stream');
 
@@ -246,7 +268,7 @@ ${trackingPixelHtml}
         `Content-Disposition: attachment; filename="${safeFilename}"`,
         `Content-Transfer-Encoding: base64`,
         ``,
-        wrapBase64(fileBuf.toString('base64'))
+        wrapBase64(b64Content)
       );
     }
 
